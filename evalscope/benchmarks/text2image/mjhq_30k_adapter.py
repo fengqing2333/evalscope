@@ -57,7 +57,6 @@ INSTALL_HINT = (
     'MJHQ-30K FID evaluation requires the optional clean-fid package. '
     "Install it with: pip install 'evalscope[mjhq_30k]'"
 )
-_CLEANFID_EXTENSIONS = {'bmp', 'jpg', 'jpeg', 'pgm', 'png', 'ppm', 'tif', 'tiff', 'webp'}
 _LOCAL_REFERENCE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
 
 
@@ -98,6 +97,9 @@ def _is_valid_image_file(path: Any) -> bool:
 
         with Image.open(image_path) as image:
             image.verify()
+        # verify() can accept truncated JPEGs that fail when Clean-FID reads the pixels.
+        with Image.open(image_path) as image:
+            image.load()
         return True
     except Exception:
         return False
@@ -165,10 +167,10 @@ def _stage_images(paths: List[str], staging_dir: Path) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
     for index, path in enumerate(paths):
         source = Path(path)
-        suffix = source.suffix.lower()
-        if suffix.lstrip('.') not in _CLEANFID_EXTENSIONS:
-            suffix = '.png'
-        destination = staging_dir / f'{index:08d}{suffix}'
+        # Clean-FID globs both *.jpg and *.JPG (likewise for JPEG and PNG). Use a
+        # single-pattern alias so case-insensitive filesystems yield each input once.
+        # Pillow detects the actual format from the unchanged file contents.
+        destination = staging_dir / f'{index:08d}.webp'
         try:
             os.link(source, destination)
         except OSError:
@@ -231,7 +233,7 @@ set of Midjourney reference images and a corpus-level Fréchet Inception Distanc
         few_shot_num=0,
         train_split=None,
         eval_split='test',
-        evaluation_version='v1.0',
+        evaluation_version='v1.1',
     )
 )
 class MJHQ30KAdapter(Text2ImageAdapter):
@@ -245,7 +247,7 @@ class MJHQ30KAdapter(Text2ImageAdapter):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._source_cache: Optional[Dict[str, Any]] = None
-        self._records_cache: Optional[List[Dict[str, Any]]] = None
+        self._records_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._fid_inputs: Dict[str, Tuple[List[str], List[str]]] = {}
         self._fid_reference_info: Dict[str, Dict[str, str]] = {}
         self._validated_reference_paths: set[str] = set()
@@ -335,7 +337,8 @@ class MJHQ30KAdapter(Text2ImageAdapter):
                 cache_dir=self.dataset_dir,
             )
         )
-        metadata_key = f'{metadata_path.resolve()}:{self._metadata_digest(metadata_path)}'
+        # Keep the HF snapshot directory even when metadata symlinks share a blob.
+        metadata_key = f'{metadata_path.absolute()}:{self._metadata_digest(metadata_path)}'
         images_root = self._cache_root(f'remote:{source}:{data_id}@{revision or ""}:{metadata_key}')
         self._source_cache = {
             'remote': True,
@@ -367,7 +370,7 @@ class MJHQ30KAdapter(Text2ImageAdapter):
                 return extract_root / category / f'{key}.jpg'
         return images_root / category / f'{key}.jpg'
 
-    def _records(self) -> List[Dict[str, Any]]:
+    def _records(self) -> Dict[str, Dict[str, Any]]:
         if self._records_cache is not None:
             return self._records_cache
 
@@ -380,7 +383,7 @@ class MJHQ30KAdapter(Text2ImageAdapter):
         if not isinstance(raw_metadata, dict) or not raw_metadata:
             raise ValueError(f'MJHQ-30K metadata file {metadata_path} must be a non-empty JSON object.')
 
-        records = []
+        records = {}
         for raw_key, entry in raw_metadata.items():
             key = _validate_metadata_key(raw_key)
             if not isinstance(entry, dict):
@@ -401,16 +404,14 @@ class MJHQ30KAdapter(Text2ImageAdapter):
                 key,
                 direct_root=source['direct_root'],
             )
-            records.append(
-                {
-                    'id': key,
-                    'prompt': prompt,
-                    'category': category,
-                    REFERENCE_KEY_FIELD: key,
-                    REFERENCE_MEMBER_FIELD: f'{category}/{key}.jpg',
-                    REFERENCE_IMAGE_KEY: str(reference_path),
-                }
-            )
+            records[key] = {
+                'id': key,
+                'prompt': prompt,
+                'category': category,
+                REFERENCE_KEY_FIELD: key,
+                REFERENCE_MEMBER_FIELD: f'{category}/{key}.jpg',
+                REFERENCE_IMAGE_KEY: str(reference_path),
+            }
         self._records_cache = records
         return records
 
@@ -420,7 +421,7 @@ class MJHQ30KAdapter(Text2ImageAdapter):
         if subset not in CATEGORIES:
             raise ValueError(f'Unknown MJHQ-30K subset {subset!r}; expected one of {list(CATEGORIES)}.')
         source = self._resolve_source()
-        records = [record for record in self._records() if record['category'] == subset]
+        records = [record for record in self._records().values() if record['category'] == subset]
         return build_dataset_from_records(
             records=records,
             sample_fields=self.record_to_sample,
@@ -482,17 +483,6 @@ class MJHQ30KAdapter(Text2ImageAdapter):
         )
         source['archive_path'] = archive_path
         return archive_path
-
-    @staticmethod
-    def _reference_member(reference_path: str, sample_metadata: Dict[str, Any], score_metadata: Dict[str, Any]) -> str:
-        """Derive the archive member when older cached reviews did not store it."""
-        category = sample_metadata.get('category') or score_metadata.get('category') or ''
-        key = (
-            sample_metadata.get(REFERENCE_KEY_FIELD)
-            or score_metadata.get(REFERENCE_KEY_FIELD)
-            or Path(reference_path).stem
-        )
-        return f'{category}/{key}.jpg'
 
     def _ensure_reference_files(self, pending: Dict[str, Dict[str, str]]) -> None:
         """Ensure selected reference images exist in the extraction root."""
@@ -637,11 +627,8 @@ class MJHQ30KAdapter(Text2ImageAdapter):
             generated_path = score_metadata.get(FileConstants.IMAGE_PATH) or sample_metadata.get(
                 FileConstants.IMAGE_PATH
             )
-            reference_path = sample_metadata.get(REFERENCE_IMAGE_KEY) or score_metadata.get(REFERENCE_IMAGE_KEY)
             if isinstance(generated_path, os.PathLike):
                 generated_path = os.fspath(generated_path)
-            if isinstance(reference_path, os.PathLike):
-                reference_path = os.fspath(reference_path)
             if not _is_valid_image_file(generated_path):
                 logger.warning(
                     f'MJHQ-30K excluding sample {sample.sample_id}: generated image is missing or invalid '
@@ -649,15 +636,20 @@ class MJHQ30KAdapter(Text2ImageAdapter):
                 )
                 skipped += 1
                 continue
-            if not isinstance(reference_path, str) or not reference_path.strip():
-                raise ValueError(f'MJHQ-30K sample {sample.sample_id} is missing {REFERENCE_IMAGE_KEY}.')
-            resolved_reference = str(Path(reference_path))
-            member = (
-                sample_metadata.get(REFERENCE_MEMBER_FIELD)
-                or score_metadata.get(REFERENCE_MEMBER_FIELD)
-                or self._reference_member(reference_path, sample_metadata, score_metadata)
-            )
-            pending_references[resolved_reference] = {'member': str(member)}
+            # Cached reviews and predictions can point into an obsolete extraction directory.
+            key = sample_metadata.get(REFERENCE_KEY_FIELD) or score_metadata.get(REFERENCE_KEY_FIELD)
+            record = self._records().get(key)
+            if (
+                record is None
+                or sample_metadata.get('category', record['category']) != record['category']
+                or sample_metadata.get('prompt', record['prompt']) != record['prompt']
+            ):
+                raise ValueError(
+                    f'MJHQ-30K sample {sample.sample_id} does not match the current dataset. '
+                    'Regenerate predictions without use_cache.'
+                )
+            resolved_reference = record[REFERENCE_IMAGE_KEY]
+            pending_references[resolved_reference] = {'member': record[REFERENCE_MEMBER_FIELD]}
             reference_by_path[resolved_reference] = resolved_reference
             generated_paths.append(str(Path(generated_path)))
             sample_ids.append(sample.sample_id)

@@ -132,7 +132,7 @@ def test_mjhq_registration_and_metadata_contract() -> None:
     assert meta.primary_metric.name == 'fid'
     assert meta.primary_metric.aggregation == 'corpus'
     assert meta.primary_metric.dimensions == {'scope': 'overall'}
-    assert meta.evaluation_version == 'v1.0'
+    assert meta.evaluation_version == 'v1.1'
 
     resolver = get_semantics_resolver()
     identity = MetricIdentity(name='fid', aggregation='corpus', dimensions={'scope': 'overall'})
@@ -549,6 +549,16 @@ def test_remote_cache_separates_hub_and_mutable_revision_snapshots(
     second_meta, second_archive = _stub_remote_dataset(second_root, color_shift=100)
     current = {'metadata': first_meta, 'archive': first_archive}
 
+    # HF can link two snapshot paths to the same metadata blob while the ZIP changes.
+    resolve = Path.resolve
+
+    def resolve_blob(path: Path, strict: bool = False) -> Path:
+        if path in (first_meta, second_meta):
+            return tmp_path / 'blobs' / 'shared-metadata'
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, 'resolve', resolve_blob)
+
     def fake_download(data_id: str, file_path: str, **kwargs: Any) -> str:
         if file_path == mjhq.METADATA_FILENAME:
             return str(current['metadata'])
@@ -614,6 +624,28 @@ def test_remote_cache_separates_hub_and_mutable_revision_snapshots(
         return Path(next(iter(subsets['animals'])).metadata[mjhq.REFERENCE_IMAGE_KEY])
 
     assert custom_reference(HubType.MODELSCOPE) != custom_reference(HubType.HUGGINGFACE)
+
+
+def test_staged_images_match_one_cleanfid_pattern_even_on_case_insensitive_filesystems(tmp_path: Path) -> None:
+    paths = [_write_image(tmp_path / f'input.{ext}', (1, 2, 3)) for ext in ('jpg', 'jpeg', 'png')]
+    staged = tmp_path / 'staged'
+    mjhq._stage_images([str(path) for path in paths], staged)
+    # clean-fid 0.1.35 globs once per extension, including both cases for JPEG and PNG.
+    extensions = 'bmp jpg jpeg pgm png ppm tif tiff webp JPEG JPG PNG'.split()
+    files = sorted(staged.iterdir())
+    assert len(files) == len(paths)
+    for source, dest in zip(paths, files):
+        assert sum(dest.suffix.lower() == f'.{ext.lower()}' for ext in extensions) == 1
+        assert dest.read_bytes() == source.read_bytes()
+
+
+def test_match_score_excludes_truncated_jpeg(tmp_path: Path) -> None:
+    adapter, samples = _load_samples(tmp_path, [('a', 'animals', 'a cat')], subset_list=['animals'])
+    path = _write_image(tmp_path / 'cut.jpg', (10, 20, 30))
+    path.write_bytes(path.read_bytes()[:-6])
+    with Image.open(path) as image:
+        image.verify()
+    assert _score_sample(adapter, samples[0], path).score.status is ScoreStatus.EXCLUDED
 
 
 def test_match_score_excludes_missing_and_corrupt_generated_images(tmp_path: Path) -> None:
@@ -795,6 +827,7 @@ def test_local_zip_is_extracted_only_for_selected_references(
     second_key = 'animals_1'
     second_sample.metadata.update(
         {
+            'prompt': 'prompt 1',
             mjhq.REFERENCE_KEY_FIELD: second_key,
             mjhq.REFERENCE_MEMBER_FIELD: f'animals/{second_key}.jpg',
             mjhq.REFERENCE_IMAGE_KEY: str(reference_path.parent / f'{second_key}.jpg'),
@@ -994,8 +1027,9 @@ def test_safe_destination_rejects_traversal_and_missing_archive_member(tmp_path:
     assert not (tmp_path / 'escape.jpg').exists()
 
 
+@pytest.mark.parametrize('truncated', [False, True])
 def test_corrupt_cached_reference_is_repaired_and_force_redownload_refreshes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, truncated: bool
 ) -> None:
     root = tmp_path / 'dataset'
     root.mkdir()
@@ -1023,7 +1057,7 @@ def test_corrupt_cached_reference_is_repaired_and_force_redownload_refreshes(
     reference_zero = Path(samples[0].metadata[mjhq.REFERENCE_IMAGE_KEY])
     original_bytes = reference_zero.read_bytes()
 
-    reference_zero.write_text('corrupt cached image', encoding='utf-8')
+    reference_zero.write_bytes(original_bytes[:-6] if truncated else b'corrupt cached image')
     repaired = adapter.aggregate_scores(scores)
     assert repaired[0].score == 2.0
     assert reference_zero.read_bytes() == original_bytes
@@ -1079,6 +1113,47 @@ def _api_service() -> Iterator[str]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize('field', [mjhq.REFERENCE_KEY_FIELD, 'prompt', 'category'])
+def test_cached_sample_must_match_current_record(tmp_path: Path, field: str) -> None:
+    adapter, samples = _load_samples(tmp_path, [('a', 'animals', 'a cat')], subset_list=['animals'])
+    sample = _score_sample(adapter, samples[0], _make_generated(tmp_path, 1)[0])
+    sample.sample_metadata[field] = 'obsolete'
+    with pytest.raises(ValueError, match='current dataset'):
+        adapter.aggregate_scores([sample])
+
+
+@pytest.mark.parametrize('rerun_review', [False, True])
+def test_cached_replay_uses_current_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rerun_review: bool
+) -> None:
+    root = tmp_path / 'dataset'
+    _stub_remote_dataset(root)
+    staged = []
+
+    def capture(reference_dir: str, generated_dir: str, **kwargs: Any) -> float:
+        staged.append(sorted(path.read_bytes() for path in Path(reference_dir).iterdir()))
+        return 1.0
+
+    fake = FakeFID()
+    monkeypatch.setattr(fake, 'compute_fid', capture)
+    monkeypatch.setattr(mjhq, '_load_cleanfid', lambda: fake)
+    with _api_service() as api_url:
+        config = dict(
+            model='test-image-model', model_task=ModelTask.IMAGE_GENERATION, eval_type=EvalType.TEXT2IMAGE,
+            api_key='test-key', api_url=api_url, no_timestamp=True, work_dir=str(tmp_path / 'work'),
+            datasets=['mjhq_30k'], dataset_dir=str(tmp_path / 'cache'),
+            dataset_args={'mjhq_30k': {'local_path': str(root), 'subset_list': ['animals']}},
+        )
+        run_task(TaskConfig(**config))
+        _, archive = _stub_remote_dataset(root, color_shift=100)
+        run_task(TaskConfig(**config, use_cache=config['work_dir'], rerun_review=rerun_review))
+    with zipfile.ZipFile(archive) as source:
+        expected = sorted(source.read(member) for member in source.namelist())
+    assert len(staged) == 2
+    assert staged[0] != expected
+    assert staged[1] == expected
 
 
 def test_evaluator_pipeline_and_cached_review_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
