@@ -273,10 +273,47 @@ describe('single report offline HTML export', () => {
     expect(doc.querySelector('.notice-warning')).toBeNull()
   })
 
+  it('keeps legacy totals across disjoint subsets separate from primary coverage', () => {
+    const report = makeReport({ num: 13 })
+    const primary = report.metrics[0]
+    primary.identity = { ...primary.identity, dimensions: { subset: 'left' } }
+    report.primary_metric_identity = primary.identity
+    report.metrics.push({
+      ...primary,
+      identity: { ...primary.identity, dimensions: { subset: 'right' } },
+      num: 3,
+      num_correct: 0,
+      score: 0,
+      categories: [{ name: ['default'], score: 0, num: 3, subsets: [{ name: 'right', score: 0, num: 3 }] }],
+    })
+    const doc = parseHtml(renderExport(report))
+    expect(metaEntries(doc)['Total Samples']).toBe('13')
+    expect(detailSection(doc).querySelector('.dataset-header')?.textContent).toContain('Samples: 13')
+    expect(readTable(summaryTable(doc)).rows[0][3]).toBe('10')
+
+    report.metrics[1].categories[0].subsets[0].metadata = { weighted: true, total_weight: 3 }
+    expect(metaEntries(parseHtml(renderExport(report)))['Total Samples']).toBe('—')
+  })
+
+  it.each([false, true])('does not infer scored samples without a primary metric (empty=%s)', (empty) => {
+    const report = makeIncompleteReport({ primary_metric_identity: null })
+    if (empty) {
+      report.metrics = []
+      report.num = 0
+      report.execution_summary = { requested: 10, succeeded: 0, errored: 10, incomplete: true }
+    }
+    const doc = parseHtml(renderExport(report))
+    expect(metaEntries(doc)['Requested samples']).toBe('10')
+    expect(readTable(summaryTable(doc)).rows[0].slice(2)).toEqual(['—', '—', '10'])
+    expect(detailSection(doc).querySelector('.dataset-header')?.textContent)
+      .toContain('Requested samples: 10 · Scored samples: —')
+  })
+
   it('keeps counts and incomplete flags specific to each dataset in a mixed report', () => {
     const legacy = makeReport({ dataset_name: 'legacy', dataset_pretty_name: 'Legacy' })
     const doc = parseHtml(renderExport([makeIncompleteReport(), legacy]))
     expect(metaEntries(doc)['Requested samples']).toBeUndefined()
+    expect(metaEntries(doc)['Total Samples']).toBe('—')
     const { rows } = readTable(summaryTable(doc))
     expect(rows[0][0]).toContain('Incomplete')
     expect(rows[1][0]).not.toContain('Incomplete')

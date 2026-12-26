@@ -191,13 +191,14 @@ function metricSampleCount(metric: ReportMetric | null): number | null {
   return total
 }
 
-function reportExportSampleCount(report: ReportData): number | null {
-  const requested = requestedSampleCount(report)
-  if (requested !== null) return requested
+function legacySampleCount(report: ReportData): number | null {
   const primary = primaryMetricOf(report)
-  if (primary !== null) return metricSampleCount(primary)
-  if (report.metrics.some((metric) => nonAggregateSubsets(metric).some(isWeightedSubset))) return null
-  return validSampleCount(report.num)
+  const weighted = report.metrics.some((metric) => nonAggregateSubsets(metric).some(isWeightedSubset))
+  // Report.num combines distinct subset cohorts. A single primary metric may cover only one.
+  if (!weighted) return validSampleCount(report.num) ?? metricSampleCount(primary)
+  const cohorts = report.metrics.map((metric) => metric.identity.dimensions?.subset)
+  if (cohorts.every((subset) => subset !== undefined) && new Set(cohorts).size > 1) return null
+  return metricSampleCount(primary)
 }
 
 function isIncompleteReport(report: ReportData): boolean {
@@ -285,11 +286,10 @@ function renderDatasetSection(report: ReportData, copy: ExportCopy, locale: Loca
   const displayName = datasetLabel(report)
   const primary = primaryMetricOf(report)
   const requested = requestedSampleCount(report)
-  const scored = primary !== null ? metricSampleCount(primary) : reportExportSampleCount(report)
   const headerStats =
     requested !== null
-      ? `${copy.requestedSamples}: ${formatCount(requested, locale)} · ${copy.scoredSamples}: ${formatCount(scored, locale)}`
-      : `${copy.samples}: ${formatCount(scored, locale)}`
+      ? `${copy.requestedSamples}: ${formatCount(requested, locale)} · ${copy.scoredSamples}: ${formatCount(metricSampleCount(primary), locale)}`
+      : `${copy.samples}: ${formatCount(legacySampleCount(report), locale)}`
 
 
   const header = `<div class="dataset-header">
@@ -352,15 +352,17 @@ export function renderSingleReportHtml(options: SingleReportExportOptions): stri
   } = options
   const copy = COPY[locale]
   const displayModel = modelName || reportRef || 'EvalScope'
-  const sampleCounts = reportList.map(reportExportSampleCount)
+  // Never add requested counts from newer reports to sample counts from legacy reports.
+  const requestedCounts = reportList.map(requestedSampleCount)
+  const showRequested = requestedCounts.some((count) => count !== null)
+  const allRequested = showRequested && requestedCounts.every((count) => count !== null)
+  const sampleCounts = showRequested ? requestedCounts : reportList.map(legacySampleCount)
   const totalSamples =
     reportList.length === 0
       ? 0
       : sampleCounts.every((count): count is number => count !== null)
         ? sampleCounts.reduce((sum, count) => sum + count, 0)
         : null
-  const showRequested = reportList.some((report) => requestedSampleCount(report) !== null)
-  const allRequested = showRequested && reportList.every((report) => requestedSampleCount(report) !== null)
   const hasIncompleteReport = reportList.some(isIncompleteReport)
   const timestamp = formatTimestamp(exportedAt, locale)
 
